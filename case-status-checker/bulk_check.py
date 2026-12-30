@@ -26,7 +26,10 @@
     - เมื่อเห็นผลลัพธ์ขึ้นในหน้าเว็บแล้ว กลับมาที่ terminal แล้วกด Enter สคริปต์จะ
       อ่านผลลัพธ์ บันทึกลงไฟล์ แล้วพาไปหน้าค้นหาว่างสำหรับรายชื่อถัดไปให้เอง
     - ผลลัพธ์จะถูกบันทึกลงไฟล์ Excel ทันทีหลังตรวจแต่ละราย ถ้าสคริปต์ถูกปิดกลางคัน
-      รันคำสั่งเดิมซ้ำได้เลย มันจะข้ามรายชื่อที่ตรวจสอบไปแล้วในไฟล์ผลลัพธ์โดยอัตโนมัติ
+      รันคำสั่งเดิมซ้ำได้เลย มันจะข้ามเฉพาะรายที่ได้ผลแล้ว (พบคดี/ไม่พบคดี) ส่วนรายที่
+      ข้ามไว้หรือ "ตรวจสอบไม่สำเร็จ" จะถูกนำกลับมาตรวจใหม่
+    - แถวที่เลขบัตรผิดรูปแบบจะไม่ถูกตรวจ แต่จะแสดงบนจอและบันทึกไว้ในชีต
+      "เลขบัตรผิดรูปแบบ" ของไฟล์ผลลัพธ์
 
 หมายเหตุสำคัญ: สคริปต์นี้เขียนจาก HTML จริงของหน้าฟอร์ม "สอบถามบุคคลล้มละลาย"
 (WEB3Q010) และข้อความ "ไม่พบรายการที่ค้นหา" ที่ยืนยันจากการทดสอบจริงแล้ว แต่ยังควร
@@ -47,6 +50,9 @@ STATUS_CLEAR = "ไม่พบคดี"
 STATUS_FOUND = "พบคดี"
 STATUS_ERROR = "ตรวจสอบไม่สำเร็จ"
 
+# เฉพาะสองสถานะนี้ที่ถือว่าตรวจเสร็จแล้ว ที่เหลือต้องตรวจซ้ำเมื่อรันใหม่
+DONE_STATUSES = (STATUS_CLEAR, STATUS_FOUND)
+
 NOT_FOUND_TEXT = "ไม่พบรายการที่ค้นหา"
 
 OUTPUT_HEADERS = [
@@ -58,40 +64,91 @@ OUTPUT_HEADERS = [
     "ตรวจสอบเมื่อ",
 ]
 
+INVALID_SHEET = "เลขบัตรผิดรูปแบบ"
+INVALID_HEADERS = [
+    "แถวในไฟล์ input",
+    "เลขทะเบียนสมาชิก",
+    "ค่าที่อยู่ในช่องเลขบัตร",
+    "ชื่อ-นามสกุล (จากไฟล์)",
+    "สาเหตุ",
+]
+
+
+def cell_text(value):
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return str(value).strip()
+
+
+def id_problem(id_str):
+    """คืนสาเหตุที่เลขบัตรใช้ค้นหาไม่ได้ หรือ "" ถ้าเลขถูกต้อง."""
+    if not id_str:
+        return "ไม่มีเลขบัตร"
+    if not (id_str.isascii() and id_str.isdigit()):
+        return "มีตัวอักษรที่ไม่ใช่ตัวเลข"
+    if len(id_str) != 13:
+        return f"มี {len(id_str)} หลัก (ต้องมี 13 หลัก)"
+    # หลักที่ 13 คำนวณจาก 12 หลักแรก ถ้าไม่ตรงแปลว่าพิมพ์เลขผิด ซึ่งถ้านำไปค้น
+    # จะได้ "ไม่พบคดี" ทั้งที่ไม่ได้ค้นคนที่ต้องการ
+    total = sum(int(d) * (13 - i) for i, d in enumerate(id_str[:12]))
+    if (11 - total % 11) % 10 != int(id_str[12]):
+        return "เลขหลักสุดท้ายไม่ถูกต้อง (น่าจะพิมพ์เลขผิด)"
+    return ""
+
 
 def read_input_rows(path, sheet_name, id_col, member_col, name_col):
+    """คืนค่า (rows, invalid): รายที่ตรวจได้ และแถวที่เลขบัตรผิดรูปแบบ."""
     wb = openpyxl.load_workbook(path, data_only=True)
     ws = wb[sheet_name]
     rows = []
-    for row in ws.iter_rows(min_row=1, values_only=True):
-        raw_id = row[id_col]
-        if raw_id is None:
+    invalid = []
+    for row_no, row in enumerate(ws.iter_rows(min_row=1, values_only=True), start=1):
+        raw_id, member_no, name = (
+            cell_text(row[col]) if col < len(row) else ""
+            for col in (id_col, member_col, name_col)
+        )
+        if not (raw_id or member_no or name):
             continue
-        id_str = str(raw_id).strip()
-        if not id_str.isdigit() or len(id_str) != 13:
-            continue
-        member_no = str(row[member_col]).strip() if row[member_col] is not None else ""
-        name = str(row[name_col]).strip() if row[name_col] is not None else ""
-        rows.append({"id": id_str, "member_no": member_no, "name": name})
-    return rows
+        if row_no == 1 and raw_id and not any(c.isdigit() for c in raw_id):
+            continue  # หัวตาราง
+        id_str = "".join(raw_id.split()).replace("-", "")
+        problem = id_problem(id_str)
+        if problem:
+            invalid.append({
+                "row": row_no, "id": raw_id, "member_no": member_no,
+                "name": name, "problem": problem,
+            })
+        else:
+            rows.append({"id": id_str, "member_no": member_no, "name": name})
+    return rows, invalid
 
 
-def load_done_ids(output_path):
-    done = set()
+def record_key(record):
+    return record["member_no"], record["id"]
+
+
+def row_key(row):
+    return cell_text(row[0]), cell_text(row[1])
+
+
+def load_done_keys(output_path):
+    """รายที่ได้ผลแล้วเท่านั้น รายที่ข้ามหรือตรวจไม่สำเร็จไม่นับ."""
     if not Path(output_path).exists():
-        return done
-    wb = openpyxl.load_workbook(output_path)
-    ws = wb.active
-    for row in ws.iter_rows(min_row=2, values_only=True):
-        if row and row[1]:
-            done.add(str(row[1]).strip())
-    return done
+        return set()
+    ws = openpyxl.load_workbook(output_path).worksheets[0]
+    return {
+        row_key(row)
+        for row in ws.iter_rows(min_row=2, max_col=len(OUTPUT_HEADERS), values_only=True)
+        if row[3] in DONE_STATUSES
+    }
 
 
 def open_or_create_output(output_path):
     if Path(output_path).exists():
         wb = openpyxl.load_workbook(output_path)
-        ws = wb.active
+        ws = wb.worksheets[0]
     else:
         wb = openpyxl.Workbook()
         ws = wb.active
@@ -99,15 +156,36 @@ def open_or_create_output(output_path):
     return wb, ws
 
 
-def append_result(wb, ws, output_path, record, status, detail):
-    ws.append([
+def write_invalid_sheet(wb, invalid):
+    """เขียนชีตเลขบัตรผิดรูปแบบใหม่ทุกครั้ง ให้ตรงกับไฟล์ input ล่าสุด."""
+    if INVALID_SHEET in wb.sheetnames:
+        del wb[INVALID_SHEET]
+    if not invalid:
+        return
+    ws = wb.create_sheet(INVALID_SHEET)
+    ws.append(INVALID_HEADERS)
+    for r in invalid:
+        ws.append([r["row"], r["member_no"], r["id"], r["name"], r["problem"]])
+
+
+def save_result(wb, ws, output_path, record, status, detail):
+    """บันทึกผล โดยเขียนทับแถวเดิมของรายเดียวกันที่ยังตรวจไม่สำเร็จ (ถ้ามี)."""
+    values = [
         record["member_no"],
         record["id"],
         record["name"],
         status,
         detail,
         dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-    ])
+    ]
+    for row in ws.iter_rows(min_row=2, max_col=len(OUTPUT_HEADERS)):
+        old = [cell.value for cell in row]
+        if row_key(old) == record_key(record) and old[3] not in DONE_STATUSES:
+            for cell, value in zip(row, values):
+                cell.value = value
+            break
+    else:
+        ws.append(values)
     wb.save(output_path)
 
 
@@ -181,23 +259,32 @@ def main():
     args = parser.parse_args()
 
     print(f"กำลังอ่านไฟล์ input: {args.input} (ชีต {args.sheet})")
-    records = read_input_rows(args.input, args.sheet, args.id_col, args.member_col, args.name_col)
-    print(f"พบรายชื่อทั้งหมด {len(records)} ราย")
+    records, invalid = read_input_rows(
+        args.input, args.sheet, args.id_col, args.member_col, args.name_col
+    )
+    print(f"พบรายชื่อที่ตรวจได้ {len(records)} ราย")
 
-    done_ids = load_done_ids(args.output)
-    if done_ids:
-        print(f"พบผลลัพธ์เดิมในไฟล์ output {len(done_ids)} ราย จะข้ามรายที่ตรวจไปแล้ว")
-    remaining = [r for r in records if r["id"] not in done_ids]
+    done_keys = load_done_keys(args.output)
+    if done_keys:
+        print(f"พบผลลัพธ์เดิมในไฟล์ output {len(done_keys)} ราย จะข้ามรายที่ตรวจเสร็จแล้ว")
+    remaining = [r for r in records if record_key(r) not in done_keys]
+
+    wb, ws = open_or_create_output(args.output)
+    write_invalid_sheet(wb, invalid)
+    wb.save(args.output)
+    if invalid:
+        print(f"\n[เตือน] เลขบัตรผิดรูปแบบ {len(invalid)} แถว จะไม่ถูกตรวจ:")
+        for r in invalid:
+            print(f"  แถว {r['row']}: สมาชิก {r['member_no'] or '-'} {r['name']} - {r['problem']}")
+        print(f"  ดูรายการนี้ได้ในชีต '{INVALID_SHEET}' ของไฟล์ {args.output}")
 
     if args.limit:
         remaining = remaining[: args.limit]
 
-    print(f"จะตรวจสอบทั้งหมด {len(remaining)} ราย ในรอบนี้\n")
+    print(f"\nจะตรวจสอบทั้งหมด {len(remaining)} ราย ในรอบนี้\n")
     if not remaining:
         print("ไม่มีรายชื่อที่ต้องตรวจสอบเพิ่ม")
         return
-
-    wb, ws = open_or_create_output(args.output)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=False)
@@ -224,7 +311,7 @@ def main():
             except Exception as e:
                 status, detail = STATUS_ERROR, f"เกิดข้อผิดพลาด: {e}"
 
-            append_result(wb, ws, args.output, record, status, detail)
+            save_result(wb, ws, args.output, record, status, detail)
             counts[status] = counts.get(status, 0) + 1
             print(f"  ผลลัพธ์: {status} {('- ' + detail) if detail else ''}")
 
@@ -234,6 +321,8 @@ def main():
         print("สรุปผลรอบนี้")
         for k, v in counts.items():
             print(f"  {k}: {v} ราย")
+        if invalid:
+            print(f"  เลขบัตรผิดรูปแบบ (ไม่ได้ตรวจ): {len(invalid)} แถว")
         print(f"บันทึกผลลัพธ์ทั้งหมดไว้ที่: {args.output}")
 
 
